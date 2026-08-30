@@ -13,6 +13,12 @@
       "category": "Control",
       "location": "https://raw.githubusercontent.com/solaegis/hubitat-drivers/main/drivers/smartwings-daynight-shade/packageManifest.json",
       "description": "Parent/child Z-Wave driver for SmartWings Levitate TDBU cellular shades."
+    },
+    {
+      "name": "Vacation Mode",
+      "category": "Convenience",
+      "location": "https://raw.githubusercontent.com/solaegis/hubitat-drivers/main/apps/vacation-mode/packageManifest.json",
+      "description": "One-trip-at-a-time Vacation location mode with optional Night prelude and end-date expiry."
     }
   ]
 }

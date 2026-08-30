@@ -1,0 +1,19 @@
+{
+  "packageName": "Vacation Mode",
+  "author": "solaegis",
+  "version": "1.0.0",
+  "minimumHEVersion": "2.2.4",
+  "dateReleased": "2026-08-30",
+  "releaseNotes": "Initial release. One-trip-at-a-time Vacation location mode with optional Night prelude, end-date expiry to Night, End early to Day, and optional vacationAllowLightRoutines hub variable for light rules.",
+  "apps": [
+    {
+      "id": "ac2a3e72-78c5-4049-b772-d3be7a19b2a8",
+      "name": "Vacation Mode",
+      "namespace": "solaegis",
+      "location": "https://raw.githubusercontent.com/solaegis/hubitat-drivers/main/apps/vacation-mode/vacation-mode.groovy",
+      "required": true,
+      "oauth": false
+    }
+  ],
+  "drivers": []
+}
