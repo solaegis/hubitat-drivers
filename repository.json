@@ -3,6 +3,12 @@
   "gitHubUrl": "https://github.com/solaegis/hubitat-drivers",
   "packages": [
     {
+      "name": "Aqara Dimmer Switch H2 (Zigbee)",
+      "category": "Control",
+      "location": "https://raw.githubusercontent.com/solaegis/hubitat-drivers/main/drivers/aqara-dimmer-switch-h2/packageManifest.json",
+      "description": "Zigbee driver for the Aqara Dimmer Switch H2 (US WS-K05E primary). Requires Zigbee mode via the Aqara Home app."
+    },
+    {
       "name": "SmartWings Day/Night Cellular Shade (Z-Wave)",
       "category": "Control",
       "location": "https://raw.githubusercontent.com/solaegis/hubitat-drivers/main/drivers/smartwings-daynight-shade/packageManifest.json",

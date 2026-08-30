@@ -1,0 +1,18 @@
+{
+  "packageName": "Aqara Dimmer Switch H2 (Zigbee)",
+  "author": "solaegis",
+  "version": "1.0.0",
+  "minimumHEVersion": "2.2.4",
+  "dateReleased": "2026-08-29",
+  "releaseNotes": "Initial release. Zigbee driver for the Aqara Dimmer Switch H2 (US WS-K05E / lumi.switch.agl007 primary; EU fingerprints best-effort). On/off and level with transition and defaultLevel, US EP1–3 button events (push/hold/doubleTap/release), Aqara FCC0 prefs with confirmed read-back attributes, CurrentMeter + Electrical Measurement bind/read, invertible 0–100 level codec, diagnostic attribute, probe-then-judge health ladder. Device must be switched from Thread to Zigbee in the Aqara Home app before Hubitat pairing.",
+  "apps": [],
+  "drivers": [
+    {
+      "id": "03d3805c-6bf5-4780-9757-feae7e5ef0b3",
+      "name": "Aqara Dimmer Switch H2 (Zigbee)",
+      "namespace": "solaegis",
+      "location": "https://raw.githubusercontent.com/solaegis/hubitat-drivers/main/drivers/aqara-dimmer-switch-h2/aqara-dimmer-switch-h2.groovy",
+      "required": true
+    }
+  ]
+}

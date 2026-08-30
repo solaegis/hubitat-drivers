@@ -21,6 +21,7 @@ driver's `packageManifest.json` (see the table below).
 
 | Driver | Platform | Manifest |
 |---|---|---|
+| [Aqara Dimmer Switch H2 (Zigbee)](drivers/aqara-dimmer-switch-h2/README.md) | Hubitat 2.2.4+ (C-5 and newer) | [packageManifest.json](https://raw.githubusercontent.com/solaegis/hubitat-drivers/main/drivers/aqara-dimmer-switch-h2/packageManifest.json) |
 | [SmartWings Day/Night Cellular Shade (Z-Wave)](drivers/smartwings-daynight-shade/README.md) | Hubitat 2.2.4+ (C-5 and newer) | [packageManifest.json](https://raw.githubusercontent.com/solaegis/hubitat-drivers/main/drivers/smartwings-daynight-shade/packageManifest.json) |
 
 ## Manual install
