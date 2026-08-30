@@ -1,0 +1,12 @@
+{
+  "author": "solaegis",
+  "gitHubUrl": "https://github.com/solaegis/hubitat-drivers",
+  "packages": [
+    {
+      "name": "SmartWings Day/Night Cellular Shade (Z-Wave)",
+      "category": "Control",
+      "location": "https://raw.githubusercontent.com/solaegis/hubitat-drivers/main/drivers/smartwings-daynight-shade/packageManifest.json",
+      "description": "Parent/child Z-Wave driver for SmartWings Levitate TDBU cellular shades."
+    }
+  ]
+}

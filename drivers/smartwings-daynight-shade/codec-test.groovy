@@ -1,0 +1,209 @@
+/**
+ *  Codec tests for the SmartWings Day/Night Cellular Shade driver.
+ *
+ *  The position codec and the Window Covering frame builder are the two parts of this
+ *  driver that cannot be exercised cheaply on a hub: getting them wrong moves a rail to
+ *  the wrong place, or silently sends decimal digits into a hexadecimal field. Both are
+ *  pure functions, so they can be tested off-hub.
+ *
+ *  These tests read the methods and constants out of the driver source rather than
+ *  restating them, so the test cannot drift from the shipped code.
+ *
+ *  Run (from this directory):
+ *    groovy codec-test.groovy smartwings-daynight-shade.groovy
+ *  Or from the repo root:
+ *    groovy drivers/smartwings-daynight-shade/codec-test.groovy \
+ *         drivers/smartwings-daynight-shade/smartwings-daynight-shade.groovy
+ *
+ *  Requires Groovy on the path. Nothing here talks to a hub or to the shade.
+ */
+
+String src = new File(args[0]).text
+
+def parseIntConst = { String name ->
+    def m = src =~ /(?m)^\s*(?:@Field\s+)?static\s+final\s+Integer\s+${name}\s*=\s*(\d+)/
+    if (!m.find()) { throw new IllegalStateException("constant not found: ${name}") }
+    return m.group(1) as Integer
+}
+
+Integer EP_TOP = parseIntConst("EP_TOP")
+Integer EP_BOTTOM = parseIntConst("EP_BOTTOM")
+Integer DEVICE_MAX = parseIntConst("DEVICE_MAX")
+Integer UI_MAX = parseIntConst("UI_MAX")
+Integer WC_POSITION_PARAM = parseIntConst("WC_POSITION_PARAM")
+
+List<String> wanted = ["uiToRaw","rawToUi","uiToHeight","heightToUi","heightToRaw","rawToHeight",
+                       "wireEp","invertPositionEnabled","rawPositionMode",
+                       "uiToShadeState","aggregateParentPosition","buildWindowView",
+                       "validateRange","safeToInt","boolPref",
+                       "wcDurationByte","windowCoveringSetCmd","windowCoveringStartLevelChangeCmd"]
+
+StringBuilder methods = new StringBuilder()
+wanted.each { name ->
+    def m = src =~ /(?m)^\s*private\s+\S+\s+${name}\s*\([^)]*\)\s*\{/
+    if (!m.find()) { throw new IllegalStateException("method not found: ${name}") }
+    int start = m.start()
+    int i = src.indexOf('{', start); int depth = 0; int end = -1
+    for (int j = i; j < src.length(); j++) {
+        if (src[j] == '{') depth++
+        else if (src[j] == '}') { depth--; if (depth == 0) { end = j; break } }
+    }
+    methods.append(src.substring(start, end + 1).replaceFirst(/private\s+/, '')).append("\n\n")
+}
+
+String harness = """
+class Codec {
+    static final Integer EP_TOP = ${EP_TOP}
+    static final Integer EP_BOTTOM = ${EP_BOTTOM}
+    static final Integer DEVICE_MAX = ${DEVICE_MAX}
+    static final Integer UI_MAX = ${UI_MAX}
+    static final Integer WC_POSITION_PARAM = ${WC_POSITION_PARAM}
+    Map settings = [:]
+
+    // Stubs so the extracted frame builders return the inner hex without Z-Wave wrapping.
+    String motorRawCmd(String inner, Integer ep) { return inner }
+    void logTrace(def msg) { }
+
+${methods.toString()}
+}
+return Codec
+"""
+
+Class codecClass = new GroovyShell().evaluate(harness)
+
+def run = { Map prefs, Closure body ->
+    def c = codecClass.newInstance()
+    c.settings = prefs
+    body(c)
+}
+
+int failures = 0
+def check = { String what, def got, def want ->
+    if (got != want) { println "  FAIL ${what}: got ${got}, want ${want}"; failures++ }
+    else println "  ok   ${what} = ${got}"
+}
+
+/** Parent UI from rail UI values — same composition refreshParentAggregate uses. */
+def parentUiFromRails = { def c, Integer bottomUi, Integer topUi ->
+    c.heightToUi(c.aggregateParentPosition(c.uiToHeight(bottomUi), c.uiToHeight(topUi)))
+}
+
+println "Height-above-sill codec (no invert)"
+run([swapRailEndpoints: false, invertPosition: false, rawPositionReporting: false]) { c ->
+    check("uiToRaw top 0",      c.uiToRaw(1, 0),   0)
+    check("uiToRaw top 50",     c.uiToRaw(1, 50),  50)
+    check("uiToRaw top 100",    c.uiToRaw(1, 100), 99)
+    check("uiToRaw bottom 100", c.uiToRaw(2, 100), 99)
+    check("rawToUi top 0",      c.rawToUi(1, 0),   0)
+    check("rawToUi top 99",     c.rawToUi(1, 99),  100)
+    check("rawToUi bottom 40",  c.rawToUi(2, 40),  40)
+    check("uiToRaw null",       c.uiToRaw(1, null), 0)
+    check("wireEp identity",    c.wireEp(1), 1)
+    check("wireEp identity 2",  c.wireEp(2), 2)
+}
+
+println "User inversion on (0 open, 100 closed)"
+run([swapRailEndpoints: false, invertPosition: true, rawPositionReporting: false]) { c ->
+    check("uiToRaw top 0",   c.uiToRaw(1, 0),  99)
+    check("uiToRaw top 100", c.uiToRaw(1, 100), 0)
+    check("rawToUi top 99",  c.rawToUi(1, 99), 0)
+    check("rawToUi bottom 0", c.rawToUi(2, 0), 100)
+    check("shade open at UI 0", c.uiToShadeState(0), "open")
+    check("shade closed at UI 100", c.uiToShadeState(100), "closed")
+}
+
+println "Calibration mode passes raw through untouched"
+run([swapRailEndpoints: false, invertPosition: true, rawPositionReporting: true]) { c ->
+    check("uiToRaw top 40", c.uiToRaw(1, 40), 40)
+    check("rawToUi top 40", c.rawToUi(1, 40), 40)
+    check("rawToUi top 99", c.rawToUi(1, 99), 99)
+}
+
+println "swapRailEndpoints remaps physical endpoints"
+run([swapRailEndpoints: true, invertPosition: false, rawPositionReporting: false]) { c ->
+    check("wireEp top->2",    c.wireEp(1), 2)
+    check("wireEp bottom->1", c.wireEp(2), 1)
+}
+
+println "A preference stored as the string 'false' must read as false"
+run([swapRailEndpoints: "false", invertPosition: "false", rawPositionReporting: "false"]) { c ->
+    check("wireEp no swap", c.wireEp(1), 1)
+    check("uiToRaw top 100", c.uiToRaw(1, 100), 99)
+}
+
+println "Parent aggregation: uncovered = (100 - topHeight) + bottomHeight"
+run([swapRailEndpoints: false, invertPosition: false, rawPositionReporting: false]) { c ->
+    check("both at header",          c.aggregateParentPosition(100, 100), 100)
+    check("full span shade",         c.aggregateParentPosition(0, 100),   0)
+    check("both at sill",            c.aggregateParentPosition(0, 0),     100)
+    check("IMG_6699 Bottom76 Top40", c.aggregateParentPosition(40, 76),   64)
+    check("IMG_6700 Bottom80 Top20", c.aggregateParentPosition(20, 80),   40)
+    check("open top Bottom70 Top0",  c.aggregateParentPosition(0, 70),    30)
+    check("shade state open",        c.uiToShadeState(100), "open")
+    check("shade state closed",      c.uiToShadeState(0),   "closed")
+    check("shade state partial",     c.uiToShadeState(1),   "partially open")
+}
+
+println "Parent aggregation under invertPosition (rail UI is flipped; parent must not pin to 100)"
+run([swapRailEndpoints: false, invertPosition: true, rawPositionReporting: false]) { c ->
+    // Physical closed: bottom sill / top header → rail UI 100 / 0 → parent UI 100 (closed)
+    check("invert full cover", parentUiFromRails(c, 100, 0), 100)
+    // Physical open: both at header → rail UI 0 / 0 → parent UI 0 (open)
+    check("invert clear pane", parentUiFromRails(c, 0, 0), 0)
+    // Physical floating bottomH=40 topH=76 → rail UI 60 / 24 → uncovered 64 → parent UI 36
+    check("invert floating 64 uncovered", parentUiFromRails(c, 60, 24), 36)
+    // Parent open target 0 must map to uncovered height 100 for motor commands
+    check("invert open → height 100", c.uiToHeight(0), 100)
+    check("invert close → height 0", c.uiToHeight(100), 0)
+    check("park top at header raw", c.heightToRaw(UI_MAX), 99)
+}
+
+println "windowView diagram: fabric between rail heights"
+run([swapRailEndpoints: false, invertPosition: false, rawPositionReporting: false]) { c ->
+    String openTop = c.buildWindowView(0, 70)
+    check("open-top caption", openTop.contains("Top 30% · Shade 70% · Bottom 0%"), true)
+    check("open-top uncovered", openTop.contains("Bottom 0 · Top 70 · Uncovered 30%"), true)
+    check("open-top has svg", openTop.contains("<svg"), true)
+    check("open-top fabric", openTop.contains("fill=\"#2c3e50\""), true)
+
+    String mid = c.buildWindowView(40, 76)
+    check("mid caption", mid.contains("Top 24% · Shade 36% · Bottom 40%"), true)
+    check("mid uncovered 64", mid.contains("Uncovered 64%"), true)
+
+    String sym = c.buildWindowView(20, 80)
+    check("sym caption", sym.contains("Top 20% · Shade 60% · Bottom 20%"), true)
+    check("sym uncovered 40", sym.contains("Uncovered 40%"), true)
+
+    String open = c.buildWindowView(100, 100)
+    check("clear caption", open.contains("Top 0% · Shade 0% · Bottom 100%"), true)
+    check("clear fabric absent", !(open =~ /<rect x="4"[^>]*fill="#2c3e50"/), true)
+
+    String closed = c.buildWindowView(0, 100)
+    check("closed caption", closed.contains("Top 0% · Shade 100% · Bottom 0%"), true)
+    check("closed fabric", closed.contains("fill=\"#2c3e50\""), true)
+}
+
+println "Window Covering frame encoding via driver builders"
+run([wcDuration: "0xFF"]) { c ->
+    // 6A 05 | parameterCount=1 | parameterId=0x0D | value | duration
+    [[0,"6A05010D00FF"],[1,"6A05010D01FF"],[15,"6A05010D0FFF"],[16,"6A05010D10FF"],
+     [50,"6A05010D32FF"],[98,"6A05010D62FF"],[99,"6A05010D63FF"]].each { pair ->
+        String got = c.windowCoveringSetCmd(pair[0], 1)
+        check("set value ${pair[0]}", got, pair[1])
+        if (got.length() != 12) { println "  FAIL frame for ${pair[0]} is ${got.length()} chars, want 12"; failures++ }
+    }
+}
+run([wcDuration: "0x00"]) { c ->
+    check("instant duration byte", c.windowCoveringSetCmd(50, 1), "6A05010D3200")
+}
+run([wcDuration: "0xFF"]) { c ->
+    check("default duration byte", c.windowCoveringSetCmd(50, 1), "6A05010D32FF")
+    String openJog = c.windowCoveringStartLevelChangeCmd(true, 1)
+    String closeJog = c.windowCoveringStartLevelChangeCmd(false, 1)
+    check("start open begins 6A06", openJog.startsWith("6A06"), true)
+    check("start close begins 6A06", closeJog.startsWith("6A06"), true)
+    check("open/close direction differ", openJog != closeJog, true)
+}
+
+println failures == 0 ? "\nALL CODEC TESTS PASSED" : "\n${failures} FAILURE(S)"
+System.exit(failures == 0 ? 0 : 1)
