@@ -31,6 +31,12 @@ import groovy.transform.Field
  *
  *  Changelog
  *
+ *  ## [1.0.1] - 2026-12-28
+ *    - The "no stored travel limits" diagnostic now clears by itself once that rail
+ *      reports reaching a position above the sill, instead of outliving the repair.
+ *      Each rail is tracked separately, so fixing one still shows the other.
+ *    - Root-endpoint reports no longer raise it, as they describe no particular rail.
+ *
  *  ## [1.0.0] - 2026-08-29
  *    - Initial release under the solaegis namespace.
  *    - Endpoint mapping: EP1 = Top rail (band upper edge), EP2 = Bottom rail (band
@@ -66,7 +72,7 @@ import groovy.transform.Field
  */
 
 /** Driver version. Must match the "version" field in packageManifest.json. */
-String version() { return "1.0.0" }
+String version() { return "1.0.1" }
 
 /*
  * Command class versions. Pinned to versions available from C-5 (Z-Wave ZIP) through
@@ -1096,17 +1102,51 @@ void zwaveEvent(hubitat.zwave.commands.windowcoveringv1.WindowCoveringReport cmd
 	// A latched target the rail never reaches, with an unknown duration, is the
 	// signature of a motor with no stored travel limits. Duration 0 means "already at
 	// target", so the target field there is merely stale and says nothing.
-	if (duration == WC_DURATION_UNKNOWN && target >= 0 && target != current) {
+	if (endPoint > 0 && limitsLookMissing(current, target, duration)) {
 		logWarn "${railLabel(endPoint)} rail accepted a target of ${target} but is sitting at ${current}. " +
 			"This rail has no travel limits stored, so it cannot position itself. Set them at the SmartWings " +
 			"remote before the hub can drive it - see the readme's calibration section."
-		updateAttr("diagnostic", "${railLabel(endPoint)} rail has no stored travel limits")
+		state["limitsMissingEp${endPoint}".toString()] = true
+		updateAttr("diagnostic", limitsMissingText(endPoint))
+	} else if (endPoint > 0 && limitsProven(current, target, duration)) {
+		clearLimitsMissing(endPoint)
 	}
 
 	// Root-endpoint reports describe no particular rail, so they stay diagnostic.
 	if (endPoint > 0 && current >= 0) {
 		handleRailReport(endPoint, current)
 	}
+}
+
+private boolean limitsLookMissing(Integer current, Integer target, Integer duration) {
+	return duration == WC_DURATION_UNKNOWN && target >= 0 && target != current
+}
+
+/**
+ * True when a report shows the rail at rest where it was sent. A motor without limits
+ * sits at 0, so a report of 0 proves nothing either way.
+ */
+private boolean limitsProven(Integer current, Integer target, Integer duration) {
+	return current > 0 && current <= DEVICE_MAX && (target == current || duration == 0)
+}
+
+private String limitsMissingText(Integer physicalEp) {
+	return "${railLabel(physicalEp)} rail has no stored travel limits".toString()
+}
+
+/**
+ * Retire the travel-limit diagnostic for a rail that has proved it can position itself.
+ * Only that message is replaced: any other condition on show is still current. Matching
+ * on the text also clears a message left behind by a version that kept no per-rail flag.
+ */
+private void clearLimitsMissing(Integer physicalEp) {
+	state.remove("limitsMissingEp${physicalEp}".toString())
+	if (device.currentValue("diagnostic")?.toString() != limitsMissingText(physicalEp)) return
+
+	Integer other = physicalEp == EP_TOP ? EP_BOTTOM : EP_TOP
+	boolean otherMissing = state["limitsMissingEp${other}".toString()] == true
+	logInfo "${railLabel(physicalEp)} rail is positioning itself, so its travel limits are stored"
+	updateAttr("diagnostic", otherMissing ? limitsMissingText(other) : "Responding normally")
 }
 
 void zwaveEvent(hubitat.zwave.commands.windowcoveringv1.WindowCoveringSupportedReport cmd, ep = 0) {

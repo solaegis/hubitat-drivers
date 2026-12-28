@@ -31,11 +31,15 @@ Integer EP_BOTTOM = parseIntConst("EP_BOTTOM")
 Integer DEVICE_MAX = parseIntConst("DEVICE_MAX")
 Integer UI_MAX = parseIntConst("UI_MAX")
 Integer WC_POSITION_PARAM = parseIntConst("WC_POSITION_PARAM")
+def durationMatch = src =~ /(?m)WC_DURATION_UNKNOWN\s*=\s*0x([0-9A-Fa-f]+)/
+if (!durationMatch.find()) { throw new IllegalStateException("constant not found: WC_DURATION_UNKNOWN") }
+Integer WC_DURATION_UNKNOWN = Integer.parseInt(durationMatch.group(1), 16)
 
 List<String> wanted = ["uiToRaw","rawToUi","uiToHeight","heightToUi","heightToRaw","rawToHeight",
                        "wireEp","invertPositionEnabled","rawPositionMode",
                        "uiToShadeState","aggregateParentPosition","buildWindowView",
                        "validateRange","safeToInt","boolPref",
+                       "railLabel","limitsLookMissing","limitsProven","limitsMissingText","clearLimitsMissing",
                        "wcDurationByte","windowCoveringSetCmd","windowCoveringStartLevelChangeCmd"]
 
 StringBuilder methods = new StringBuilder()
@@ -58,7 +62,13 @@ class Codec {
     static final Integer DEVICE_MAX = ${DEVICE_MAX}
     static final Integer UI_MAX = ${UI_MAX}
     static final Integer WC_POSITION_PARAM = ${WC_POSITION_PARAM}
+    static final Integer WC_DURATION_UNKNOWN = ${WC_DURATION_UNKNOWN}
     Map settings = [:]
+    Map state = [:]
+    Map attrs = [:]
+    Map getDevice() { return [currentValue: { String n -> attrs[n] }] }
+    void updateAttr(String n, def v) { attrs[n] = v }
+    void logInfo(def msg) { }
 
     // Stubs so the extracted frame builders return the inner hex without Z-Wave wrapping.
     String motorRawCmd(String inner, Integer ep) { return inner }
@@ -203,6 +213,36 @@ run([wcDuration: "0xFF"]) { c ->
     check("start open begins 6A06", openJog.startsWith("6A06"), true)
     check("start close begins 6A06", closeJog.startsWith("6A06"), true)
     check("open/close direction differ", openJog != closeJog, true)
+}
+
+println "Travel-limit diagnostic: raised and retired per rail"
+run([swapRailEndpoints: false]) { c ->
+    check("latched target is missing limits", c.limitsLookMissing(0, 50, 254), true)
+    check("duration 0 is not missing limits", c.limitsLookMissing(0, 50, 0), false)
+    check("at target proves limits",          c.limitsProven(50, 50, 254), true)
+    check("at rest proves limits",            c.limitsProven(50, 0, 0), true)
+    check("sitting at 0 proves nothing",      c.limitsProven(0, 0, 0), false)
+    check("mid-travel proves nothing",        c.limitsProven(30, 50, 254), false)
+    check("unknown position proves nothing",  c.limitsProven(254, 254, 0), false)
+
+    // Message left by 1.0.0, which stored no flag
+    c.attrs.diagnostic = "Top rail has no stored travel limits"
+    c.clearLimitsMissing(2)
+    check("other rail does not clear it", c.attrs.diagnostic, "Top rail has no stored travel limits")
+    c.clearLimitsMissing(1)
+    check("own rail clears it", c.attrs.diagnostic, "Responding normally")
+
+    c.state = [limitsMissingEp1: true, limitsMissingEp2: true]
+    c.attrs.diagnostic = c.limitsMissingText(1)
+    c.clearLimitsMissing(1)
+    check("falls back to the other rail", c.attrs.diagnostic, "Bottom rail has no stored travel limits")
+    c.clearLimitsMissing(2)
+    check("both fixed", c.attrs.diagnostic, "Responding normally")
+    check("flags gone", c.state, [:])
+
+    c.attrs.diagnostic = "Battery needs replacing"
+    c.clearLimitsMissing(1)
+    check("unrelated message kept", c.attrs.diagnostic, "Battery needs replacing")
 }
 
 println failures == 0 ? "\nALL CODEC TESTS PASSED" : "\n${failures} FAILURE(S)"

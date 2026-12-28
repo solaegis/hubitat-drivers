@@ -69,14 +69,21 @@ limits stored, so it cannot position itself.
 
 Set the limits at the SmartWings remote, **per rail**:
 
-1. Select the rail on the remote.
-2. Hold **UP + STOP** for about 5 seconds — the shade jogs to acknowledge.
-3. Move the rail to the position you want treated as the upper limit, then hold
-   **UP + STOP** for about 2 seconds.
-4. Hold **DOWN + STOP** for about 5 seconds.
-5. Move the rail to the lower limit, then hold **DOWN + STOP** for about 2 seconds.
+1. Select the rail on the remote. The 9-channel Levitate remote switches rails with its
+   **H/L** button (H = top, L = bottom). The WR08-08CH has a button row for each: left =
+   top, right = bottom. On both, move both rails, then save once. The WR01-15CH has no
+   rail switch, so pair each motor to its own channel and save each one. Never use
+   channel 0, which moves every motor.
+2. **Only if limits are already stored:** hold **UP + STOP** for 5 seconds, until the
+   motor jogs once. A motor with no limits skips this step.
+3. Move the rail to its upper limit, then hold **UP + STOP** for 2 seconds, until the
+   motor jogs **twice**. Two jogs mean it saved.
+4. Do the same for the lower limit with **DOWN + STOP**.
 
-Repeat for the other rail, then run **Configure** on the device.
+Then run **Configure**, and set the rail's child device to 50.
+
+The `diagnostic` message clears by itself once the rail reports reaching a position above
+0. A report of exactly 0 does not clear it, because a motor with no limits also reports 0.
 
 *Consult your remote's own instructions — SmartWings has shipped several remotes and the
 button combinations differ between them.*
