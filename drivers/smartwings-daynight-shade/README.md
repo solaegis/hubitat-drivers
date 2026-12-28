@@ -63,9 +63,14 @@ around it.
 The tell is in the logs, at Debug or above:
 
 ```
-Top rail accepted a target of 50 but is sitting at 0. This rail has no travel
+Top rail accepted a target of 50 but is still at 0. This rail has no travel
 limits stored, so it cannot position itself.
 ```
+
+The motors report their starting position until they stop, 40-50 seconds later, so the
+driver only says this after seeing the same stuck reading twice, at least a minute
+apart. Until the limits are set, that rail and the parent show `windowShade` as
+`unknown`.
 
 Set the limits at the SmartWings remote, **per rail**:
 
@@ -98,7 +103,7 @@ If a rail moves but ends up at the opposite end from what you asked for:
    (`…-1` is physical EP1, `…-2` is EP2) and whether the value rises toward the header.
 3. If EP1 is clearly the **lower** edge of the fabric band, turn on **Swap rail
    endpoints**.
-4. Turn raw position reporting back off.
+4. Turn raw position reporting back off. If you forget, it turns itself off after 2 hours.
 
 ### If a rail still does not move
 
@@ -155,7 +160,7 @@ same place. This is deliberate, and it is why a rail you set to 99 reports back 
 | Invert position scale | Off | Report and accept 0 as open, 100 as closed. Applies to both rails and the parent. |
 | Delay between motor commands | 2000 ms | Gap between the two rails' commands, so the second does not collide with the first. |
 | Supervised commands | Off | Wraps motor commands in Z-Wave Supervision and retries unacknowledged ones. |
-| Raw position reporting | Off | Calibration only. Passes raw values through untouched. |
+| Raw position reporting | Off | Calibration only. Passes raw values through untouched. Turns itself off after 2 hours. |
 | Silent refreshes before offline | 3 | How many unanswered refreshes before `commStatus` becomes `offline`. |
 | Logging level | Info | Error, Warn, Info, Debug or Trace. |
 | Debug logging duration | 30 minutes | How long Debug or Trace stays on before dropping back. |
@@ -168,7 +173,7 @@ same place. This is deliberate, and it is why a rail you set to 99 reports back 
 | `bottomPosition` | parent | Bottom rail height above the sill (same scale as the Bottom child). |
 | `topPosition` | parent | Top rail height above the sill (same scale as the Top child). |
 | `windowView` | parent | Compact HTML/SVG of the fabric band. Shown at the top of **Preferences** on the device page (reopen that tab after Refresh). Hubitat **Easy Dashboard** has no Attribute tile; use legacy **Hubitat Dashboard** → Attribute → `windowView` if you want it on a dashboard. |
-| `windowShade` | parent + children | `open`, `closed`, `partially open`, `opening`, `closing`. |
+| `windowShade` | parent + children | `open`, `closed`, `partially open`, `opening`, `closing`, or `unknown` when a rail has no travel limits. |
 | `battery` | parent | 0–100. |
 | `commStatus` | parent | `online` / `offline`. The hub's link to the shade. |
 | `diagnostic` | parent | Last significant condition, in plain words. |
@@ -184,7 +189,7 @@ Beyond the standard `WindowShade` and `Refresh` commands:
 | Command | Use |
 |---|---|
 | `configure` | Probe endpoints, repair the lifeline association, create children, refresh. Safe to re-run. |
-| `createChildDevices` | Create or repair the two rail children. |
+| `createChildDevices` | Create or repair the two rail children, including a label ending in the wrong rail name (" - Top" / " - Bottom"). |
 | `deviceDiagnostics` | Dump driver and device state to the log at Warn, so it is visible whatever your log level. |
 | `probeEndpoints` | Ask the shade what endpoints and capabilities it has. |
 | `probeWindowCovering` | Read the position parameter on the root and both rails. |

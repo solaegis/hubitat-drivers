@@ -30,6 +30,8 @@ Integer EP_TOP = parseIntConst("EP_TOP")
 Integer EP_BOTTOM = parseIntConst("EP_BOTTOM")
 Integer DEVICE_MAX = parseIntConst("DEVICE_MAX")
 Integer UI_MAX = parseIntConst("UI_MAX")
+Integer LIMITS_CONFIRM_SEC = parseIntConst("LIMITS_CONFIRM_SEC")
+Integer TRAVEL_WINDOW_SEC = parseIntConst("TRAVEL_WINDOW_SEC")
 Integer WC_POSITION_PARAM = parseIntConst("WC_POSITION_PARAM")
 def durationMatch = src =~ /(?m)WC_DURATION_UNKNOWN\s*=\s*0x([0-9A-Fa-f]+)/
 if (!durationMatch.find()) { throw new IllegalStateException("constant not found: WC_DURATION_UNKNOWN") }
@@ -40,6 +42,8 @@ List<String> wanted = ["uiToRaw","rawToUi","uiToHeight","heightToUi","heightToRa
                        "uiToShadeState","aggregateParentPosition","buildWindowView",
                        "validateRange","safeToInt","boolPref",
                        "railLabel","limitsLookMissing","limitsProven","limitsMissingText","clearLimitsMissing",
+                       "noteTravel","travelTarget","travelShadeState","limitsMissing","handleWindowCovering","handleRailReport","refreshParentAggregate","railHeight","railUiToHeight",
+                       "openAmountToShadeState","correctedRailLabel","windowViewPreferenceHtml","safeToLong",
                        "wcDurationByte","windowCoveringSetCmd","windowCoveringStartLevelChangeCmd"]
 
 StringBuilder methods = new StringBuilder()
@@ -62,6 +66,8 @@ class Codec {
     static final Integer DEVICE_MAX = ${DEVICE_MAX}
     static final Integer UI_MAX = ${UI_MAX}
     static final Integer WC_POSITION_PARAM = ${WC_POSITION_PARAM}
+    static final Integer TRAVEL_WINDOW_SEC = ${TRAVEL_WINDOW_SEC}
+    static final Integer LIMITS_CONFIRM_SEC = ${LIMITS_CONFIRM_SEC}
     static final Integer WC_DURATION_UNKNOWN = ${WC_DURATION_UNKNOWN}
     Map settings = [:]
     Map state = [:]
@@ -69,6 +75,24 @@ class Codec {
     Map getDevice() { return [currentValue: { String n -> attrs[n] }] }
     void updateAttr(String n, def v) { attrs[n] = v }
     void logInfo(def msg) { }
+    void logDebug(def msg) { }
+    List warnings = []
+    void logWarn(def msg) { warnings << msg.toString() }
+
+    // Hub stand-ins: a settable clock, a job list, and children that never show a new
+    // value, which is the worst case of the asynchronous event read-back.
+    long clock = 1000000L
+    Long now() { return clock }
+    Map jobs = [:]
+    void runIn(Integer sec, String handler) { jobs[handler] = sec }
+    void recordSuccess() { }
+    Map rail = [1: [:], 2: [:]]
+    def getChildByEndPoint(Integer ep) { return null }
+    void sendPositionEvent(Integer ep, Integer v) { if (ep > 0) rail[ep].position = v else attrs.position = v }
+    void sendShadeEvent(Integer ep, String v) { if (ep > 0) rail[ep].shade = v else attrs.windowShade = v }
+    void updateAttr(String n, def v, String unit) { attrs[n] = v }
+    void updateWindowView(Integer b, Integer t) { attrs.view = [b, t] }
+    String fmtDesc(String str) { return str }
 
     // Stubs so the extracted frame builders return the inner hex without Z-Wave wrapping.
     String motorRawCmd(String inner, Integer ep) { return inner }
@@ -210,9 +234,9 @@ run([wcDuration: "0xFF"]) { c ->
     check("default duration byte", c.windowCoveringSetCmd(50, 1), "6A05010D32FF")
     String openJog = c.windowCoveringStartLevelChangeCmd(true, 1)
     String closeJog = c.windowCoveringStartLevelChangeCmd(false, 1)
-    check("start open begins 6A06", openJog.startsWith("6A06"), true)
-    check("start close begins 6A06", closeJog.startsWith("6A06"), true)
-    check("open/close direction differ", openJog != closeJog, true)
+    // 6A 06 | properties (bit 6 = down) | parameterId=0x0D | duration
+    check("start opening frame", openJog, "6A06000DFF")
+    check("start closing frame", closeJog, "6A06400DFF")
 }
 
 println "Travel-limit diagnostic: raised and retired per rail"
@@ -243,6 +267,106 @@ run([swapRailEndpoints: false]) { c ->
     c.attrs.diagnostic = "Battery needs replacing"
     c.clearLimitsMissing(1)
     check("unrelated message kept", c.attrs.diagnostic, "Battery needs replacing")
+}
+
+println "Slow travel is not a missing limit; a rail that stays stuck is"
+run([:]) { c ->
+    c.attrs.windowShade = "opening"
+    c.handleWindowCovering(1, 99, 99, 0)
+    c.attrs.windowShade = "opening"
+    c.handleWindowCovering(2, 0, 99, 254)          // 12 s into a 50 s move
+    check("no warning mid-travel", c.warnings, [])
+    check("still opening", c.attrs.windowShade, "opening")
+    check("second look armed", c.jobs.containsKey("recheckTravelLimits"), true)
+    c.clock += 38000
+    c.handleWindowCovering(2, 99, 99, 0)
+    check("arrived: open", c.attrs.windowShade, "open")
+    check("arrived: no warning", c.warnings, [])
+    check("arrived: suspicion dropped", c.state.limitsSuspectEp2, null)
+}
+run([:]) { c ->
+    c.handleWindowCovering(1, 0, 99, 254)
+    c.clock += 5000
+    c.handleWindowCovering(1, 0, 99, 254)
+    check("a repeat after 5 s is too soon", c.warnings, [])
+    c.clock += 65000
+    c.handleWindowCovering(1, 0, 99, 254)
+    check("stuck rail is reported", c.warnings.size(), 1)
+    check("diagnostic set", c.attrs.diagnostic, "Top rail has no stored travel limits")
+    c.handleWindowCovering(2, 0, 0, 0)
+    check("rail state unknown", c.rail[1].shade, "unknown")
+    check("parent state unknown, not open", c.attrs.windowShade, "unknown")
+    check("parent position not invented", c.attrs.position, null)
+    c.clock += 10800000
+    c.handleWindowCovering(1, 0, 99, 254)
+    check("not logged again at the next poll", c.warnings.size(), 1)
+    c.handleWindowCovering(1, 99, 99, 0)
+    check("repaired: diagnostic clears", c.attrs.diagnostic, "Responding normally")
+    check("repaired: parent closed", c.attrs.windowShade, "closed")
+}
+
+println "Two rails reporting together, before either child shows its new value"
+[[:], [invertPosition: true], [rawPositionReporting: true], [invertPosition: true, rawPositionReporting: true]].each { prefs ->
+    run(prefs) { c ->
+        c.handleRailReport(1, 99)
+        c.handleRailReport(2, 0)
+        check("closed ${prefs}", [c.attrs.windowShade, c.attrs.position], ["closed", prefs.invertPosition ? 100 : 0])
+        c.handleRailReport(2, 99)
+        check("open ${prefs}", [c.attrs.windowShade, c.attrs.position], ["open", prefs.invertPosition ? 0 : 100])
+        check("diagram heights ${prefs}", c.attrs.view, [100, 100])
+        c.handleRailReport(2, 0)
+        check("preferences diagram ${prefs}", c.windowViewPreferenceHtml().contains("Shade 100%"), true)
+    }
+}
+run([swapRailEndpoints: true]) { c ->
+    c.handleRailReport(2, 99)
+    c.handleRailReport(1, 0)
+    check("swapped endpoints: closed", c.attrs.windowShade, "closed")
+}
+
+println "A second command mid-travel (seen on hardware: stops at 73, reports it as arrived)"
+check("travel window ends before the settle refresh", TRAVEL_WINDOW_SEC < parseIntConst("TRAVEL_SETTLE_SEC"), true)
+[[:], [invertPosition: true]].each { prefs ->
+    run(prefs) { c ->
+        c.handleRailReport(1, 99); c.handleRailReport(2, 99)
+        c.noteTravel(1, 99); c.noteTravel(2, 0)
+        c.clock += 14000
+        c.handleWindowCovering(2, 73, 73, 0)
+        check("rail closing ${prefs}", c.rail[2].shade, "closing")
+        check("parent closing ${prefs}", c.attrs.windowShade, "closing")
+        check("position still updates ${prefs}", c.attrs.position, prefs.invertPosition ? 27 : 73)
+        c.clock += 31000
+        c.handleWindowCovering(2, 0, 0, 0)
+        check("arrived ${prefs}", [c.rail[2].shade, c.attrs.windowShade], ["closed", "closed"])
+        c.noteTravel(2, 99)
+        c.handleWindowCovering(2, 30, 30, 0)
+        check("reopening ${prefs}", c.attrs.windowShade, "opening")
+        c.clock += 60000
+        c.handleWindowCovering(2, 30, 30, 0)
+        check("stopped part-way ${prefs}", c.attrs.windowShade, "partially open")
+        c.noteTravel(1, 40)
+        c.handleWindowCovering(1, 80, 80, 0)
+        check("top rail coming down opens the window ${prefs}", [c.rail[1].shade, c.attrs.windowShade], ["closing", "opening"])
+    }
+}
+
+println "The parked rail answers first (seen on hardware: opening flipped back to closed)"
+run([:]) { c ->
+    c.handleRailReport(1, 99); c.handleRailReport(2, 0)
+    c.noteTravel(1, 99); c.noteTravel(2, 99)
+    c.handleWindowCovering(1, 99, 99, 0)
+    check("still opening", c.attrs.windowShade, "opening")
+    c.clock += 52000
+    c.handleWindowCovering(2, 99, 99, 0)
+    check("then open", c.attrs.windowShade, "open")
+}
+
+println "Child labels"
+run([:]) { c ->
+    check("wrong rail fixed", c.correctedRailLabel("Living Room Front - Top", "Bottom"), "Living Room Front - Bottom")
+    check("right rail kept", c.correctedRailLabel("Living Room Front - Top", "Top"), "Living Room Front - Top")
+    check("custom label kept", c.correctedRailLabel("Big Top", "Bottom"), "Big Top")
+    check("no label", c.correctedRailLabel(null, "Bottom"), null)
 }
 
 println failures == 0 ? "\nALL CODEC TESTS PASSED" : "\n${failures} FAILURE(S)"

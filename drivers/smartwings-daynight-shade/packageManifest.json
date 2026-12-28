@@ -1,10 +1,10 @@
 {
   "packageName": "SmartWings Day/Night Cellular Shade (Z-Wave)",
   "author": "solaegis",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "minimumHEVersion": "2.2.4",
   "dateReleased": "2026-12-28",
-  "releaseNotes": "1.0.1: The no-stored-travel-limits diagnostic now clears by itself, per rail, once the rail reports reaching a position. 1.0.0: Initial release. Parent/child driver for the SmartWings Levitate top-down/bottom-up cellular shade, Z-Wave variant. Parent aggregates the uncovered fraction of the window from both rails; open, close and setPosition share one code path and drive the Bottom rail with the Top rail parked open. Invert position scale is a single preference that flips 0/100 for both rails and the parent. Includes a report-liveness health ladder and off-hub codec tests.",
+  "releaseNotes": "1.0.2: No more false travel-limit alarms while a rail is still moving; rails without limits show unknown instead of open; corrected Start Position Change frame; raw position reporting turns itself off after 2 hours; Create Child Devices fixes swapped Top/Bottom labels. 1.0.1: The no-stored-travel-limits diagnostic now clears by itself, per rail, once the rail reports reaching a position. 1.0.0: Initial release. Parent/child driver for the SmartWings Levitate top-down/bottom-up cellular shade, Z-Wave variant. Parent aggregates the uncovered fraction of the window from both rails; open, close and setPosition share one code path and drive the Bottom rail with the Top rail parked open. Invert position scale is a single preference that flips 0/100 for both rails and the parent. Includes a report-liveness health ladder and off-hub codec tests.",
   "apps": [],
   "drivers": [
     {

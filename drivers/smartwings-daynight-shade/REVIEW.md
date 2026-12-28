@@ -105,6 +105,8 @@ one of them an event through `parse()`. That read is not guaranteed to see the e
 sent, so the aggregate would intermittently combine the new value of one rail with the
 stale value of the rail that had just moved. The reporting rail's value is now passed in
 directly, and only the *other* rail is read back.
+*(1.0.2: the other rail can be just as stale, because both often report within
+milliseconds. Both heights now come from `state`, in a single-threaded driver.)*
 
 **Calibration mode was not raw.** Caught by the codec tests. `rawToUi` promoted raw 99 to
 100 *before* the calibration early-return, so the mode advertised as showing exactly what

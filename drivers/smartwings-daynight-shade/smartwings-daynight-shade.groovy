@@ -31,6 +31,24 @@ import groovy.transform.Field
  *
  *  Changelog
  *
+ *  ## [1.0.2] - 2026-12-28
+ *    - No more false "no stored travel limits" alarms. The motors report their starting
+ *      position until they stop, 40-50 s later, so the diagnostic now needs the same
+ *      stuck reading twice, at least a minute apart, and is logged once.
+ *    - The follow-up refresh waits 60 s instead of 12, and a rail still travelling no
+ *      longer overwrites "opening"/"closing" with its old state or, when a second command
+ *      interrupts it, with "partially open".
+ *    - A rail without travel limits shows windowShade "unknown", as does the parent,
+ *      instead of a made-up "open".
+ *    - Start Position Change sends the frame the Z-Wave specification defines; it had an
+ *      extra byte and a reserved bit set.
+ *    - Raw position reporting turns itself off after 2 hours, and no longer makes the
+ *      parent read 1% when the shade is closed.
+ *    - Create Child Devices also corrects a child label that names the wrong rail.
+ *    - The Preferences window diagram is right when the position scale is inverted.
+ *    - Runs single threaded and combines the rails from state, so two rails reporting
+ *      together cannot produce a wrong overall position. Saving preferences refreshes.
+ *
  *  ## [1.0.1] - 2026-12-28
  *    - The "no stored travel limits" diagnostic now clears by itself once that rail
  *      reports reaching a position above the sill, instead of outliving the repair.
@@ -72,7 +90,7 @@ import groovy.transform.Field
  */
 
 /** Driver version. Must match the "version" field in packageManifest.json. */
-String version() { return "1.0.1" }
+String version() { return "1.0.2" }
 
 /*
  * Command class versions. Pinned to versions available from C-5 (Z-Wave ZIP) through
@@ -118,7 +136,13 @@ String version() { return "1.0.1" }
 @Field static final Map WC_DURATION_NOTES = [0: "already at target", 254: "unknown", 255: "factory default"]
 
 @Field static final Integer ENDPOINT_PROBE_RETRY_SEC = 20
-@Field static final Integer TRAVEL_SETTLE_SEC = 12
+/** Full travel takes 40-50 s, and the motor reports its starting position until it stops. */
+@Field static final Integer TRAVEL_SETTLE_SEC = 60
+/** A stuck reading must repeat after this long before it means missing travel limits. */
+@Field static final Integer LIMITS_CONFIRM_SEC = 60
+/** Shorter than the settle time, so the settle refresh always reports the real state. */
+@Field static final Integer TRAVEL_WINDOW_SEC = 55
+@Field static final Integer RAW_MODE_MAX_SEC = 7200
 @Field static final Integer REFRESH_WATCHDOG_SEC = 25
 
 @Field static final Map CONTROL_CC_OPTIONS = [
@@ -134,6 +158,7 @@ metadata {
 	definition(name: "SmartWings Day/Night Cellular Shade (Z-Wave)",
 	           namespace: "solaegis",
 	           author: "solaegis",
+	           singleThreaded: true,
 	           importUrl: "https://raw.githubusercontent.com/solaegis/hubitat-drivers/main/drivers/smartwings-daynight-shade/smartwings-daynight-shade.groovy") {
 
 		capability "Actuator"
@@ -203,7 +228,7 @@ metadata {
 
 		input name: "rawPositionReporting", type: "bool",
 			title: fmtTitle("Raw position reporting (calibration only)"),
-			description: fmtDesc("Pass the device's raw 0-99 through untouched, bypassing all inversion. Use this to work out which way each rail runs, then turn it back off."),
+			description: fmtDesc("Pass the device's raw 0-99 through untouched, bypassing all inversion. Use this to work out which way each rail runs, it turns itself off after 2 hours."),
 			defaultValue: false
 
 		input name: "failureThreshold", type: "number",
@@ -241,6 +266,9 @@ void updated() {
 	logDebug "Preferences saved"
 	checkLogLevel()
 	armSchedules()
+	armRawModeTimeout()
+	// The scale preferences change what every stored position means.
+	runIn(3, "executeRefreshCmds")
 
 	// A lifeline association that was never confirmed means remote-driven movement
 	// never reaches the hub, and no amount of polling will paper over it.
@@ -308,13 +336,44 @@ private void disarmSchedules() {
 	unschedule("warnEndpointsMissing")
 	unschedule("refreshWatchdog")
 	unschedule("settleAfterTravel")
+	unschedule("recheckTravelLimits")
+	unschedule("rawModeOff")
 	unschedule("executeRefreshCmds")
 	unschedule("configure")
 	unschedule("logsOff")
 }
 
 void scheduledRefresh() {
+	// Also catches calibration left on by a version that had no timeout.
+	if (rawPositionMode() && now() >= safeToLong(state.rawModeOffAt, 0L)) {
+		rawModeOff()
+		return
+	}
 	logDebug "Scheduled reconcile"
+	executeRefreshCmds()
+}
+
+private void armRawModeTimeout() {
+	unschedule("rawModeOff")
+	if (!rawPositionMode()) {
+		state.remove("rawModeOffAt")
+		return
+	}
+	state.rawModeOffAt = now() + (RAW_MODE_MAX_SEC * 1000L)
+	runIn(RAW_MODE_MAX_SEC, "rawModeOff")
+}
+
+/** Calibration mode is easy to forget, and while it is on no rail ever reads 100. */
+void rawModeOff() {
+	state.remove("rawModeOffAt")
+	if (!rawPositionMode()) return
+	logWarn "Raw position reporting turned off - it is for calibration only"
+	device.updateSetting("rawPositionReporting", [value: "false", type: "bool"])
+	runIn(3, "executeRefreshCmds")
+}
+
+/** Second look at a rail that seemed stuck. */
+void recheckTravelLimits() {
 	executeRefreshCmds()
 }
 
@@ -450,6 +509,11 @@ private Integer rawToUi(Integer ep, def rawValue) {
 	return heightToUi(rawToHeight(raw))
 }
 
+/** A rail position as shown on a device page, back to height above the sill. */
+private Integer railUiToHeight(def uiPosition) {
+	return rawPositionMode() ? rawToHeight(uiPosition) : uiToHeight(uiPosition)
+}
+
 /**
  * Map logical Top/Bottom role to the physical multi-channel endpoint (and back —
  * the swap is an involution). Default: EP_TOP=1, EP_BOTTOM=2.
@@ -476,7 +540,11 @@ private boolean rawPositionMode() {
  * glass. When invertPosition is on, UI values are flipped first so 0 still means open.
  */
 private String uiToShadeState(Integer uiPosition) {
-	Integer openAmount = uiToHeight(uiPosition)
+	return openAmountToShadeState(uiToHeight(uiPosition))
+}
+
+/** The same for a value already in "higher is more open" space. */
+private String openAmountToShadeState(Integer openAmount) {
 	if (openAmount <= 0) return "closed"
 	if (openAmount >= UI_MAX) return "open"
 	return "partially open"
@@ -735,10 +803,30 @@ private boolean repairChild(childDev, Integer physicalEp) {
 			logDebug "Could not rename ${childDev.displayName} to ${wantName}: ${e.message}"
 		}
 	}
+	// The label is the user's own, so only a rail word naming the opposite rail is changed.
+	String rail = railLabel(physicalEp)
+	String label = childDev.label
+	String fixed = correctedRailLabel(label, rail)
+	if (fixed != label) {
+		try {
+			childDev.label = fixed
+			logInfo "Relabelled '${label}' to '${fixed}': it controls the ${rail} rail"
+			changed = true
+		} catch (Exception e) {
+			logWarn "Could not relabel '${label}', which controls the ${rail} rail: ${e.message}"
+		}
+	}
 	if (changed) {
 		logDebug "Repaired ${childDev.displayName}: endPoint = ${physicalEp}, name = ${wantName}"
 	}
 	return changed
+}
+
+/** "Den - Top" becomes "Den - Bottom" when the child drives the Bottom rail. Anything else is kept. */
+private String correctedRailLabel(String label, String rail) {
+	String opposite = (rail == "Top") ? "Bottom" : (rail == "Bottom") ? "Top" : null
+	if (!label || !opposite || !label.endsWith(" - " + opposite)) return label
+	return label.substring(0, label.length() - opposite.length()) + rail
 }
 
 private def getChildByEndPoint(Integer physicalEp) {
@@ -900,31 +988,24 @@ private void sendBatteryEvent(def rawLevel) {
  * Recompute the parent from both rails. Called after either rail reports, because
  * how open the window is depends on both.
  *
- * The reporting rail's value is passed in rather than read back from its child. An
- * event sent through parse() is not guaranteed to be visible to currentValue() in the
- * same execution, so reading both rails back here would intermittently aggregate the
- * new value of one rail with the stale value of the one that just moved.
+ * Heights come from state, not from the children: an event sent through parse() is not
+ * guaranteed to be visible to currentValue() yet, and the two rails often report within
+ * milliseconds of each other.
  */
-private void refreshParentAggregate(Integer reportingLogicalEp, Integer reportingUi) {
-	Integer otherLogical = (reportingLogicalEp == EP_BOTTOM) ? EP_TOP : EP_BOTTOM
-	Integer otherPhysical = wireEp(otherLogical)
-	def otherChild = getChildByEndPoint(otherPhysical)
-
-	if (!otherChild) {
-		logDebug "Skipping parent aggregation until the ${railLabel(otherPhysical)} rail child exists"
+private void refreshParentAggregate() {
+	// A rail without travel limits reports 0 wherever it really is, so any figure
+	// calculated from it would be invented.
+	if (limitsMissing(EP_TOP) || limitsMissing(EP_BOTTOM)) {
+		sendShadeEvent(0, "unknown")
 		return
 	}
 
-	Integer otherUi = safeToInt(otherChild.currentValue("position"), -1)
-	if (otherUi < 0) {
-		logDebug "Skipping parent aggregation until the ${railLabel(otherPhysical)} rail has reported a position"
+	Integer bottomHeight = railHeight(wireEp(EP_BOTTOM))
+	Integer topHeight = railHeight(wireEp(EP_TOP))
+	if (bottomHeight == null || topHeight == null) {
+		logDebug "Skipping parent aggregation until both rails have reported a position"
 		return
 	}
-
-	Integer bottomUi = (reportingLogicalEp == EP_BOTTOM) ? reportingUi : otherUi
-	Integer topUi    = (reportingLogicalEp == EP_TOP)    ? reportingUi : otherUi
-	Integer bottomHeight = uiToHeight(bottomUi)
-	Integer topHeight = uiToHeight(topUi)
 
 	if (bottomHeight > topHeight) {
 		logWarn "Rails report a crossed band (Top height ${topHeight}, Bottom height ${bottomHeight}). " +
@@ -932,12 +1013,21 @@ private void refreshParentAggregate(Integer reportingLogicalEp, Integer reportin
 	}
 
 	Integer uncovered = aggregateParentPosition(bottomHeight, topHeight)
-	Integer parentPosition = heightToUi(uncovered)
-	sendPositionEvent(0, parentPosition)
-	sendShadeEvent(0, uiToShadeState(parentPosition))
-	updateAttr("bottomPosition", bottomUi, "%")
-	updateAttr("topPosition", topUi, "%")
+	sendPositionEvent(0, heightToUi(uncovered))
+	Integer bottomTarget = travelTarget(wireEp(EP_BOTTOM))
+	Integer topTarget = travelTarget(wireEp(EP_TOP))
+	Integer uncoveredTarget = aggregateParentPosition(
+		bottomTarget != null ? bottomTarget : bottomHeight, topTarget != null ? topTarget : topHeight)
+	sendShadeEvent(0, travelShadeState(uncovered, uncoveredTarget))
 	updateWindowView(bottomHeight, topHeight)
+}
+
+/** Last reported height of a rail, or null. The child is the fallback after an upgrade. */
+private Integer railHeight(Integer physicalEp) {
+	def stored = state["heightEp${physicalEp}".toString()]
+	if (stored != null) return safeToInt(stored, 0)
+	def shown = getChildByEndPoint(physicalEp)?.currentValue("position")
+	return shown == null ? null : railUiToHeight(shown)
 }
 
 /**
@@ -970,7 +1060,7 @@ private String windowViewPreferenceHtml() {
 		if (cached) return cached
 		return fmtDesc("No rail positions yet. Run Refresh, then reopen Preferences.")
 	}
-	return buildWindowView(bottom, top)
+	return buildWindowView(railUiToHeight(bottom), railUiToHeight(top))
 }
 
 /*
@@ -1099,23 +1189,75 @@ void zwaveEvent(hubitat.zwave.commands.windowcoveringv1.WindowCoveringReport cmd
 	logDebug "Window Covering report ep ${endPoint}: parameter ${cmd.parameterId}, current ${current}, " +
 		"target ${target}, duration ${duration}${WC_DURATION_NOTES[duration] ? " (${WC_DURATION_NOTES[duration]})" : ''}"
 
-	// A latched target the rail never reaches, with an unknown duration, is the
-	// signature of a motor with no stored travel limits. Duration 0 means "already at
-	// target", so the target field there is merely stale and says nothing.
-	if (endPoint > 0 && limitsLookMissing(current, target, duration)) {
-		logWarn "${railLabel(endPoint)} rail accepted a target of ${target} but is sitting at ${current}. " +
+	// Root-endpoint reports describe no particular rail, so they stay diagnostic.
+	if (endPoint > 0) handleWindowCovering(endPoint, current, target, duration)
+}
+
+/**
+ * Travelling and stuck look the same in one report: a target the rail has not reached,
+ * with an unknown duration. Time tells them apart, so the first such reading only arms a
+ * second look.
+ */
+private void handleWindowCovering(Integer endPoint, Integer current, Integer target, Integer duration) {
+	String suspectKey = "limitsSuspectEp${endPoint}".toString()
+
+	if (!limitsLookMissing(current, target, duration)) {
+		state.remove(suspectKey)
+		if (limitsProven(current, target, duration)) clearLimitsMissing(endPoint)
+	} else if (!limitsMissing(endPoint)) {
+		Map suspect = state[suspectKey] as Map
+		boolean same = suspect && suspect.current == current && suspect.target == target
+		if (!same) {
+			state[suspectKey] = [current: current, target: target, at: now()]
+			runIn(LIMITS_CONFIRM_SEC + 5, "recheckTravelLimits")
+		}
+		if (!same || (now() - safeToLong(suspect.at, 0L)) < (LIMITS_CONFIRM_SEC * 1000L)) {
+			logDebug "${railLabel(endPoint)} rail is travelling from ${current} to ${target}, or stuck - checking again"
+			recordSuccess()
+			return
+		}
+		state.remove(suspectKey)
+		logWarn "${railLabel(endPoint)} rail accepted a target of ${target} but is still at ${current}. " +
 			"This rail has no travel limits stored, so it cannot position itself. Set them at the SmartWings " +
 			"remote before the hub can drive it - see the readme's calibration section."
 		state["limitsMissingEp${endPoint}".toString()] = true
 		updateAttr("diagnostic", limitsMissingText(endPoint))
-	} else if (endPoint > 0 && limitsProven(current, target, duration)) {
-		clearLimitsMissing(endPoint)
 	}
 
-	// Root-endpoint reports describe no particular rail, so they stay diagnostic.
-	if (endPoint > 0 && current >= 0) {
-		handleRailReport(endPoint, current)
+	if (current >= 0) handleRailReport(endPoint, current)
+}
+
+/** Remember where a rail was sent. */
+private void noteTravel(Integer physicalEp, Integer rawTarget) {
+	state["travelEp${physicalEp}".toString()] = [target: rawToHeight(rawTarget), at: now()]
+}
+
+/**
+ * Height a rail is still travelling to, or null when it has arrived or run out of time.
+ *
+ * The driver's own record is used because the motor's is no help: a second command makes
+ * it stop, report the point it stopped at as if that were its target, and move on.
+ */
+private Integer travelTarget(Integer physicalEp) {
+	String key = "travelEp${physicalEp}".toString()
+	Map travel = state[key] as Map
+	if (!travel) return null
+	boolean expired = (now() - safeToLong(travel.at, 0L)) >= (TRAVEL_WINDOW_SEC * 1000L)
+	if (expired || limitsMissing(physicalEp) || railHeight(physicalEp) == travel.target) {
+		state.remove(key)
+		return null
 	}
+	return safeToInt(travel.target, 0)
+}
+
+/** windowShade for something now at one open amount and heading for another (null = at rest). */
+private String travelShadeState(Integer openAmount, Integer targetAmount) {
+	if (targetAmount == null || targetAmount == openAmount) return openAmountToShadeState(openAmount)
+	return targetAmount > openAmount ? "opening" : "closing"
+}
+
+private boolean limitsMissing(Integer physicalEp) {
+	return state["limitsMissingEp${physicalEp}".toString()] == true
 }
 
 private boolean limitsLookMissing(Integer current, Integer target, Integer duration) {
@@ -1273,14 +1415,16 @@ private void handleRailReport(Integer physicalEp, Integer rawValue) {
 	}
 
 	Integer uiPosition = rawToUi(ep, rawValue)
+	Integer height = rawToHeight(rawValue)
+	state["heightEp${physicalEp}".toString()] = height
 	sendPositionEvent(physicalEp, uiPosition)
-	sendShadeEvent(physicalEp, uiToShadeState(uiPosition))
+	sendShadeEvent(physicalEp, limitsMissing(physicalEp) ? "unknown" : travelShadeState(height, travelTarget(physicalEp)))
 	if (ep == EP_BOTTOM) {
 		updateAttr("bottomPosition", uiPosition, "%")
 	} else if (ep == EP_TOP) {
 		updateAttr("topPosition", uiPosition, "%")
 	}
-	refreshParentAggregate(ep, uiPosition)
+	refreshParentAggregate()
 	recordSuccess()
 }
 
@@ -1411,6 +1555,9 @@ private String controlCommandClass() {
 private String railSetCmd(Integer rawValue, Integer ep) {
 	Integer value = validateRange(rawValue, 0, 0, DEVICE_MAX)
 	String cc = controlCommandClass()
+	// A new command restarts the clock on "is this rail stuck?".
+	state.remove("limitsSuspectEp${ep}".toString())
+	noteTravel(ep, value)
 	logDebug "Setting ${railLabel(ep)} rail to raw ${value} using ${cc}"
 
 	switch (cc) {
@@ -1429,6 +1576,7 @@ private String railGetCmd(Integer ep) {
 }
 
 private String railStartLevelChangeCmd(boolean opening, Integer ep) {
+	noteTravel(ep, opening ? DEVICE_MAX : 0)
 	switch (controlCommandClass()) {
 		case "basic":
 		case "multilevel":
@@ -1440,6 +1588,7 @@ private String railStartLevelChangeCmd(boolean opening, Integer ep) {
 }
 
 private String railStopLevelChangeCmd(Integer ep) {
+	state.remove("travelEp${ep}".toString())
 	switch (controlCommandClass()) {
 		case "basic":
 		case "multilevel":
@@ -1472,10 +1621,13 @@ private String windowCoveringGetCmd(Integer param, Integer ep) {
 	return zwaveSecureEncap(ep > 0 ? multiChannelRawCmd(inner, ep) : inner)
 }
 
-/** WINDOW_COVERING_START_LEVEL_CHANGE (0x6A 0x06). Bit 6 of the properties byte is direction. */
+/**
+ * WINDOW_COVERING_START_LEVEL_CHANGE (0x6A 0x06): properties, parameter id, duration.
+ * Bit 6 of the properties byte is direction (1 = down); the other bits are reserved.
+ */
 private String windowCoveringStartLevelChangeCmd(boolean opening, Integer ep) {
-	Integer properties = opening ? 0x20 : 0x60
-	String inner = String.format("6A06%02X%02X%02X%02X", properties, WC_POSITION_PARAM, 0, wcDurationByte())
+	Integer properties = opening ? 0x00 : 0x40
+	String inner = String.format("6A06%02X%02X%02X", properties, WC_POSITION_PARAM, wcDurationByte())
 	return motorRawCmd(inner, ep)
 }
 
