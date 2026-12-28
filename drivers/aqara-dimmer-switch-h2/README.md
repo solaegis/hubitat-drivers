@@ -62,7 +62,7 @@ Thread firmware — re-run the Zigbee switch in Aqara Home and re-pair.
 |---|---|
 | `Switch` / `SwitchLevel` / `ChangeLevel` / `Light` | On/off and 1–100% dimming |
 | `PushableButton` / `HoldableButton` / `DoubleTapableButton` / `ReleasableButton` | US: button 1 = power, 2 = bright, 3 = dim (`push`/`hold`/`doubleTap`/`release` commands included) |
-| `PowerMeter` / `EnergyMeter` / `VoltageMeasurement` / `CurrentMeter` | Requires neutral wire; may stay empty without it |
+| `PowerMeter` / `EnergyMeter` / `VoltageMeasurement` / `CurrentMeter` | Requires a neutral wire. Without one the dimmer reports zeros and `diagnostic` says so. Voltage and current appear only if the dimmer includes them in its periodic status |
 | `TemperatureMeasurement` | Device temperature; respects hub °C/°F scale |
 | `Refresh` / `Configuration` / `HealthCheck` | Configure after install or preference changes; emits `checkInterval` |
 | `healthStatus` / `lastCheckin` / `diagnostic` | Report-liveness health ladder; Thread-mode and metering hints on `diagnostic` |
@@ -90,11 +90,11 @@ Thread firmware — re-run the Zigbee switch in Aqara Home and re-pair.
 | Symptom | Check |
 |---|---|
 | Pairs but never updates switch/level | `diagnostic` mentions Thread mode — purple ring required |
-| Power / energy stay blank | `diagnostic` says metering not reported — check neutral wire |
+| Power / energy stay at 0 with the light on | Metering needs a neutral wire; `diagnostic` says when it looks disconnected |
 | Physical buttons do nothing in Hubitat | Run **Configure**; confirm Multistate binds on EP1–3 |
 | Load does not follow the knob/buttons | `operationMode` is `decoupled` — expected; use automations or turn decoupled off |
 | Flicker at low levels | Raise **Minimum brightness** (confirm via `deviceMinLevel`) |
-| `healthStatus` offline | `lastCheckin` stale past `checkInterval`; run **Refresh** |
+| `healthStatus` offline | `lastCheckin` (updated at most every 5 minutes) stale past `checkInterval`; run **Refresh** |
 
 Enable **debug logging**, run **Configure**, reproduce once. Prefer quoting `diagnostic` /
 Current States over raw log lines when asking for help.

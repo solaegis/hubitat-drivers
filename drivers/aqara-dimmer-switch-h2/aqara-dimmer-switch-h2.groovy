@@ -25,6 +25,24 @@ import groovy.transform.Field
  *
  *  Changelog
  *
+ *  ## [1.0.1] - 2026-12-28
+ *    - Fix energy being shown as power: Aqara struct tag 0x95 is energy (kWh) and 0x98 is
+ *      power (W). They were swapped, and energy was also divided by 1000.
+ *    - Fix power reading 10x too high from Electrical Measurement (the unit is 0.1 W), and
+ *      voltage 10x too high from the Aqara struct (0.01 V on this dimmer).
+ *    - Read live power from Analog Input on endpoint 21 and ask for reports of it. Stop
+ *      reading RMS voltage and current, which the dimmer rejects as unsupported.
+ *    - Read power shortly after the light switches. If the light is on but power and energy
+ *      are both zero, diagnostic says the neutral wire is probably not connected. The old
+ *      check could not fire, because the dimmer reports zeros without a neutral.
+ *    - Stop taking switch and level from the Aqara struct. On hardware it says "off" while
+ *      the light is on, so the hub showed a lit light as off.
+ *    - Drop on/off and level reporting setup. It went to endpoint 21, which rejected it, and
+ *      the dimmer reports both without it.
+ *    - Wait 40 s, not 20 s, before suggesting Thread mode: Configure alone takes about 20 s.
+ *    - lastCheckin updates at most every 5 minutes and logs at debug, not info every minute.
+ *    - Accept manufacturer and model values that the hub has already decoded to text.
+ *
  *  ## [1.0.0] - 2026-08-29
  *    - Initial release under the solaegis namespace.
  *    - On/Off (0x0006) and Level Control (0x0008) with transition time and defaultLevel.
@@ -56,12 +74,13 @@ import groovy.transform.Field
  */
 
 /** Driver version. Must match the "version" field in packageManifest.json. */
-String version() { return "1.0.0" }
+String version() { return "1.0.1" }
 
 @Field static final Integer CLUSTER_BASIC = 0x0000
 @Field static final Integer CLUSTER_ON_OFF = 0x0006
 @Field static final Integer CLUSTER_LEVEL = 0x0008
 @Field static final Integer CLUSTER_MULTISTATE = 0x0012
+@Field static final Integer CLUSTER_ANALOG_INPUT = 0x000C
 @Field static final Integer CLUSTER_ELECTRICAL = 0x0B04
 @Field static final Integer CLUSTER_AQARA = 0xFCC0
 @Field static final Integer AQARA_MFR_CODE = 0x115F
@@ -77,25 +96,37 @@ String version() { return "1.0.0" }
 @Field static final Integer EP_POWER = 1
 @Field static final Integer EP_BRIGHT = 2
 @Field static final Integer EP_DIM = 3
+/** Endpoint whose Analog Input presentValue is live power in watts (float). */
+@Field static final Integer EP_METER = 21
 
 @Field static final Integer UI_LEVEL_MAX = 100
 @Field static final Integer WIRE_LEVEL_MAX = 254
 
 @Field static final Integer LOGS_OFF_SEC = 1800
-@Field static final Integer THREAD_MODE_WARN_SEC = 20
+@Field static final Integer THREAD_MODE_WARN_SEC = 40
 @Field static final Integer POWER_HINT_SEC = 60
+/** Let the fade finish before reading power. */
+@Field static final Integer METER_READ_SEC = 15
+@Field static final Integer METER_JUDGE_SEC = 5
+@Field static final Integer CHECKIN_EVENT_SEC = 300
+/** Electrical Measurement ActivePower is in 0.1 W (acPowerDivisor 10 on WS-K05E). */
+@Field static final BigDecimal AC_POWER_DIVISOR = 10.0
+/** Anything above this is a decoding error, not a dimmer load. */
+@Field static final Integer POWER_SANE_MAX_W = 5000
 /** ZCL transition time is uint16 tenths of a second (max 6553.5 s). */
 @Field static final Integer TRANSITION_TENTHS_MAX = 0xFFFF
+
+@Field static final String NO_METERING = "Zigbee OK; no power or energy measured with the light on (neutral wire probably not connected)"
 
 /** Xiaomi / Aqara 0x00F7 struct tags used by this driver. */
 @Field static final Map XIAOMI_TAGS = [
 	0x03: "deviceTemperature",
-	0x64: "onOff",
-	0x65: "brightness",
-	0x95: "power",
+	0x64: "onOff",      // decoded but not used: reads 0 even when the light is on
+	0x65: "brightness", // decoded but not used: the Level cluster is authoritative
+	0x95: "energy",
 	0x96: "voltage",
 	0x97: "current",
-	0x98: "energy",
+	0x98: "power",
 ]
 
 metadata {
@@ -221,6 +252,10 @@ void initialize() {
 	unschedule("healthCheck")
 	unschedule("warnIfNoZigbeeResponse")
 	unschedule("warnIfNoPowerReport")
+	unschedule("readMetering")
+	unschedule("judgeMetering")
+	state.remove("powerReported")
+	state.remove("powerWarnLogged")
 	scheduleHealthCheck()
 	runIn(2, "configureNow")
 }
@@ -237,14 +272,13 @@ void uninstalled() {
 List configure() {
 	logInfo "Configuring bindings and reporting"
 	updateDataValue("manufacturer", "Aqara")
+	sendEvent(name: "driverVersion", value: version())
 	sendEvent(name: "numberOfButtons", value: 3)
 	emitCheckInterval()
 	state.awaitingZigbeeResponse = true
 	state.sawZigbeeCluster = false
-	state.powerReported = false
-	state.powerWarnLogged = false
 	runIn(THREAD_MODE_WARN_SEC, "warnIfNoZigbeeResponse")
-	runIn(POWER_HINT_SEC, "warnIfNoPowerReport")
+	runIn(POWER_HINT_SEC, "readMetering")
 
 	String dni = device.deviceNetworkId
 	String zid = device.zigbeeId
@@ -257,8 +291,10 @@ List configure() {
 	}
 	cmds << zdoBindCmd(dni, intToHex(EP_POWER, 1), CLUSTER_AQARA, zid)
 	cmds << zdoBindCmd(dni, intToHex(EP_POWER, 1), CLUSTER_ELECTRICAL, zid)
-	cmds += zigbee.onOffConfig()
-	cmds += zigbee.levelConfig()
+	cmds << zdoBindCmd(dni, intToHex(EP_METER, 1), CLUSTER_ANALOG_INPUT, zid)
+	cmds << meterReportingCmd(dni)
+	// No reporting setup for On/Off or Level: the dimmer reports both unprompted, and it
+	// restarted when setup was sent to endpoint 1 (seen once, 2026-12-28).
 	cmds += preferenceWriteCommands()
 	cmds += refreshCommands()
 	updateAttr("diagnostic", "Configure sent — waiting for Zigbee response")
@@ -377,6 +413,7 @@ void parse(String description) {
 
 	boolean functional = (clusterInt == CLUSTER_ON_OFF || clusterInt == CLUSTER_LEVEL ||
 		clusterInt == CLUSTER_MULTISTATE || clusterInt == CLUSTER_ELECTRICAL ||
+		clusterInt == CLUSTER_ANALOG_INPUT ||
 		clusterInt == CLUSTER_AQARA)
 	markSeen(functional)
 
@@ -406,6 +443,9 @@ void parse(String description) {
 		case CLUSTER_MULTISTATE:
 			parseMultistateInput(descMap)
 			break
+		case CLUSTER_ANALOG_INPUT:
+			parseAnalogInput(descMap)
+			break
 		case CLUSTER_ELECTRICAL:
 			parseElectricalMeasurement(descMap)
 			break
@@ -425,14 +465,14 @@ private void parseBasicCluster(Map descMap) {
 	Integer attrInt = Integer.parseInt(descMap.attrId as String, 16)
 	switch (attrInt) {
 		case 0x0004:
-			String manufacturer = hexToAscii(descMap.value as String)
+			String manufacturer = basicText(descMap.value as String)
 			if (manufacturer) {
 				updateDataValue("manufacturer", manufacturer)
 				logInfo "Manufacturer: ${manufacturer}"
 			}
 			break
 		case 0x0005:
-			String model = hexToAscii(descMap.value as String)
+			String model = basicText(descMap.value as String)
 			if (model) {
 				updateDataValue("model", model)
 				logInfo "Model: ${model}"
@@ -447,7 +487,9 @@ private void parseBasicCluster(Map descMap) {
 private void parseOnOffCluster(Map descMap) {
 	if (descMap.attrId != "0000" || descMap.value == null) return
 	String value = (descMap.value == "01" || descMap.value == "1") ? "on" : "off"
+	boolean changed = device.currentValue("switch")?.toString() != value
 	updateAttr("switch", value)
+	if (changed) runIn(METER_READ_SEC, "readMetering")
 }
 
 private void parseLevelCluster(Map descMap) {
@@ -477,30 +519,37 @@ private void parseMultistateInput(Map descMap) {
 	])
 }
 
+/** Active power in 0.1 W. Used only until endpoint 21 has given its more precise value. */
 private void parseElectricalMeasurement(Map descMap) {
 	if (descMap.attrId == null || descMap.value == null) return
 	Integer attrInt = Integer.parseInt(descMap.attrId as String, 16)
-	Long rawValue = Long.parseLong(descMap.value as String, 16)
-
-	switch (attrInt) {
-		case 0x0505: // RMS Voltage
-			BigDecimal voltage = (rawValue as BigDecimal) / 10.0
-			updateAttr("voltage", voltage.setScale(1, BigDecimal.ROUND_HALF_UP), "V")
-			state.powerReported = true
-			break
-		case 0x0508: // RMS Current
-			BigDecimal current = (rawValue as BigDecimal) / 1000.0
-			updateAttr("amperage", current.setScale(3, BigDecimal.ROUND_HALF_UP), "A")
-			state.powerReported = true
-			break
-		case 0x050B: // Active Power (signed Int16 in ZCL)
-			Integer signed = (int) ((short) (rawValue & 0xFFFF))
-			updateAttr("power", signed, "W")
-			state.powerReported = true
-			break
-		default:
-			logDebug "Electrical attr 0x${intToHex(attrInt, 2)} = ${rawValue}"
+	if (attrInt != 0x050B) {
+		logDebug "Electrical attr 0x${intToHex(attrInt, 2)} = ${descMap.value}"
+		return
 	}
+	if (state.meterEndpointSeen) return
+	Integer raw = Integer.parseInt(descMap.value as String, 16)
+	emitPower((int) ((short) (raw & 0xFFFF)) / AC_POWER_DIVISOR)
+}
+
+/** Live power: Analog Input presentValue on endpoint 21, a float in watts. */
+private void parseAnalogInput(Map descMap) {
+	if (descMap.attrId != "0055" || descMap.value == null) return
+	String endpoint = (descMap.sourceEndpoint ?: descMap.endpoint ?: "") as String
+	if (!endpoint || Integer.parseInt(endpoint, 16) != EP_METER) return
+	Float watts = hexToFloat(descMap.value as String)
+	if (watts == null || watts.isNaN() || watts.isInfinite()) return
+	if (emitPower(watts as BigDecimal)) state.meterEndpointSeen = true
+}
+
+/** Returns false, and changes nothing, when the value cannot be a real load. */
+private boolean emitPower(BigDecimal watts) {
+	if (watts < -1 || watts > POWER_SANE_MAX_W) {
+		logDebug "Ignoring implausible power ${watts} W"
+		return false
+	}
+	updateAttr("power", watts.max(0.0).setScale(1, BigDecimal.ROUND_HALF_UP), "W")
+	return true
 }
 
 private void parseAqaraCluster(Map descMap) {
@@ -555,33 +604,21 @@ private void applyXiaomiStruct(Map decoded) {
 	if (decoded.containsKey("deviceTemperature")) {
 		emitTemperature(decoded.deviceTemperature as Integer)
 	}
-	if (decoded.containsKey("onOff")) {
-		updateAttr("switch", (decoded.onOff as Boolean) ? "on" : "off")
-	}
-	if (decoded.containsKey("brightness")) {
-		Integer wire = decoded.brightness as Integer
-		Integer ui = wireLevelToUi(wire)
-		updateAttr("level", ui, "%")
-	}
+	// Never take switch or level from here: the struct reports "off" while the load is on.
 	if (decoded.containsKey("power")) {
-		BigDecimal power = (decoded.power as BigDecimal).setScale(1, BigDecimal.ROUND_HALF_UP)
-		updateAttr("power", power, "W")
-		state.powerReported = true
+		emitPower(decoded.power as BigDecimal)
 	}
 	if (decoded.containsKey("voltage")) {
-		BigDecimal voltage = ((decoded.voltage as BigDecimal) / 10).setScale(1, BigDecimal.ROUND_HALF_UP)
+		BigDecimal voltage = ((decoded.voltage as BigDecimal) / 100).setScale(1, BigDecimal.ROUND_HALF_UP)
 		updateAttr("voltage", voltage, "V")
-		state.powerReported = true
 	}
 	if (decoded.containsKey("current")) {
 		BigDecimal current = ((decoded.current as BigDecimal) / 1000).setScale(3, BigDecimal.ROUND_HALF_UP)
 		updateAttr("amperage", current, "A")
-		state.powerReported = true
 	}
 	if (decoded.containsKey("energy")) {
-		BigDecimal energy = ((decoded.energy as BigDecimal) / 1000).setScale(3, BigDecimal.ROUND_HALF_UP)
+		BigDecimal energy = (decoded.energy as BigDecimal).setScale(3, BigDecimal.ROUND_HALF_UP)
 		updateAttr("energy", energy, "kWh")
-		state.powerReported = true
 	}
 }
 
@@ -724,6 +761,18 @@ private Map parseXiaomiStruct(String hexValue) {
 	return result
 }
 
+/** IEEE-754 float from the big-endian hex the hub hands over, or null if malformed. */
+private Float hexToFloat(String hex) {
+	if (!(hex ==~ /[0-9A-Fa-f]{8}/)) return null
+	return Float.intBitsToFloat(Long.parseLong(hex, 16).intValue())
+}
+
+/** The hub usually decodes Basic strings itself; decode only what is still hex. */
+private String basicText(String value) {
+	boolean stillHex = value.length() % 2 == 0 && value ==~ /(?:[2-7][0-9A-Fa-f])+/ && value.length() >= 8
+	return stillHex ? hexToAscii(value) : value
+}
+
 /** Convert a hex string to bytes without relying on Hubitat HexUtils (off-hub testable). */
 private byte[] hexStringToBytes(String hex) {
 	String clean = hex.replaceAll("\\s", "")
@@ -825,6 +874,18 @@ private String rattrCmd(String dni, String epHex, Integer cluster, Integer attr,
 	return "he rattr 0x${dni} 0x${epHex} 0x${intToHex(cluster, 2)} 0x${intToHex(attr, 2)} ${mfrSuffix}"
 }
 
+/** Report power every 10 s to 10 min, on a change of 1 W (float 1.0, little-endian). */
+private String meterReportingCmd(String dni) {
+	return "he cr 0x${dni} 0x${intToHex(EP_METER, 1)} 0x${intToHex(CLUSTER_ANALOG_INPUT, 2)} 0x0055 0x39 10 600 {0000803F} {}"
+}
+
+private List meterReadCommands(String dni) {
+	return [
+		rattrCmd(dni, intToHex(EP_METER, 1), CLUSTER_ANALOG_INPUT, 0x0055, "{}"),
+		rattrCmd(dni, intToHex(EP_POWER, 1), CLUSTER_ELECTRICAL, 0x050B, "{}"),
+	]
+}
+
 /*
  *******************************************************************************
  * Preference → Zigbee writes
@@ -870,9 +931,7 @@ private List refreshCommands() {
 	List cmds = []
 	cmds << rattrCmd(dni, ep1, CLUSTER_ON_OFF, 0x0000, "{}")
 	cmds << rattrCmd(dni, ep1, CLUSTER_LEVEL, 0x0000, "{}")
-	cmds << rattrCmd(dni, ep1, CLUSTER_ELECTRICAL, 0x0505, "{}") // RMS Voltage
-	cmds << rattrCmd(dni, ep1, CLUSTER_ELECTRICAL, 0x0508, "{}") // RMS Current
-	cmds << rattrCmd(dni, ep1, CLUSTER_ELECTRICAL, 0x050B, "{}") // Active Power
+	cmds += meterReadCommands(dni)
 	cmds << rattrCmd(dni, ep1, CLUSTER_AQARA, ATTR_XIAOMI_STRUCT, mfrSuffix)
 	cmds << rattrCmd(dni, ep1, CLUSTER_AQARA, ATTR_OPERATION_MODE, mfrSuffix)
 	cmds << rattrCmd(dni, ep1, CLUSTER_AQARA, ATTR_MIN_BRIGHTNESS, mfrSuffix)
@@ -936,10 +995,14 @@ void healthCheck() {
  *        last-seen for diagnostics but do not clear the offline ladder.
  */
 private void markSeen(boolean functional) {
-	state.lastSeenMs = now()
-	// Minute resolution so updateAttr dirty-check suppresses per-frame event churn.
-	String timestamp = new Date().format("yyyy-MM-dd HH:mm")
-	updateAttr("lastCheckin", timestamp)
+	Long nowMs = now()
+	state.lastSeenMs = nowMs
+	if (nowMs - ((state.lastCheckinMs ?: 0L) as Long) >= CHECKIN_EVENT_SEC * 1000L) {
+		state.lastCheckinMs = nowMs
+		String timestamp = new Date().format("yyyy-MM-dd HH:mm")
+		sendEvent(name: "lastCheckin", value: timestamp)
+		logDebug "lastCheckin is ${timestamp}"
+	}
 	if (functional) {
 		recordSuccess()
 	}
@@ -981,13 +1044,26 @@ void warnIfNoZigbeeResponse() {
 	updateAttr("diagnostic", msg)
 }
 
-/** Fires only when Zigbee is answering but metering never arrived (neutral-wire hint). */
-void warnIfNoPowerReport() {
-	if (state.powerReported || state.powerWarnLogged) return
-	if (!state.sawZigbeeCluster) return
-	logInfo "Power monitoring unavailable — neutral wire may not be installed, or the device has not reported metering yet."
-	state.powerWarnLogged = true
-	updateAttr("diagnostic", "Zigbee OK; metering not reported (check neutral wire)")
+/** Read power once the light has settled, then judge whether metering works at all. */
+void readMetering() {
+	sendZigbeeCommands(delayBetween(meterReadCommands(device.deviceNetworkId), 400))
+	runIn(METER_JUDGE_SEC, "judgeMetering")
+}
+
+/**
+ * Without a neutral wire the dimmer still answers, but with zeros. Zero is only
+ * suspicious while the light is on and no energy has ever been counted.
+ */
+void judgeMetering() {
+	if (device.currentValue("switch")?.toString() != "on") return
+	BigDecimal power = (device.currentValue("power") ?: 0) as BigDecimal
+	BigDecimal energy = (device.currentValue("energy") ?: 0) as BigDecimal
+	boolean hinted = device.currentValue("diagnostic")?.toString() == NO_METERING
+	if (power == 0 && energy == 0) {
+		if (state.sawZigbeeCluster) updateAttr("diagnostic", NO_METERING)
+	} else if (hinted) {
+		updateAttr("diagnostic", "Responding normally")
+	}
 }
 
 void logsOff() {

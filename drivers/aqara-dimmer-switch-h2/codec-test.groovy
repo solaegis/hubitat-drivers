@@ -45,12 +45,14 @@ List<String> wanted = [
 	"powerOnBehaviorValue", "powerOnBehaviorName", "validateRange", "safeToInt", "intToHex",
 	"boolPref", "transitionTenths",
 	"onOffCmd", "moveToLevelCmd", "levelMoveCmd", "levelStopCmd",
-	"zdoBindCmd", "wattrUint8Cmd", "rattrCmd",
+	"zdoBindCmd", "wattrUint8Cmd", "rattrCmd", "meterReportingCmd", "meterReadCommands",
+	"hexToFloat", "basicText", "emitPower", "parseElectricalMeasurement", "parseAnalogInput",
+	"applyXiaomiStruct", "emitTemperature", "parseOnOffCluster", "markSeen", "readMetering", "judgeMetering",
 ]
 
 StringBuilder methods = new StringBuilder()
 wanted.each { name ->
-	def m = src =~ /(?m)^\s*private\s+\S+\s+${name}\s*\([^)]*\)\s*\{/
+	def m = src =~ /(?m)^(?:private\s+\S+|void)\s+${name}\s*\([^)]*\)\s*\{/
 	if (!m.find()) { throw new IllegalStateException("method not found: ${name}") }
 	int start = m.start()
 	int i = src.indexOf('{', start); int depth = 0; int end = -1
@@ -75,7 +77,32 @@ class Codec {
 	static final Integer AQARA_MFR_CODE = ${AQARA_MFR_CODE}
 	static final Integer TRANSITION_TENTHS_MAX = ${TRANSITION_TENTHS_MAX}
 	static final Map XIAOMI_TAGS = [${xiaomiTagsBody}]
+	static final Integer CLUSTER_ANALOG_INPUT = ${parseIntConst("CLUSTER_ANALOG_INPUT")}
+	static final Integer CLUSTER_ELECTRICAL = ${parseIntConst("CLUSTER_ELECTRICAL")}
+	static final Integer EP_METER = ${parseIntConst("EP_METER")}
+	static final Integer METER_READ_SEC = ${parseIntConst("METER_READ_SEC")}
+	static final Integer METER_JUDGE_SEC = ${parseIntConst("METER_JUDGE_SEC")}
+	static final Integer CHECKIN_EVENT_SEC = ${parseIntConst("CHECKIN_EVENT_SEC")}
+	static final Integer POWER_SANE_MAX_W = ${parseIntConst("POWER_SANE_MAX_W")}
+	static final BigDecimal AC_POWER_DIVISOR = 10.0
+	static final String NO_METERING = "no metering"
 	Map settings = [:]
+	Map state = [:]
+	Map attrs = [:]
+	Map location = [temperatureScale: "F"]
+	List scheduled = []
+	List sent = []
+	int checkins = 0
+	long clock = 1000000000L
+	def getDevice() { [deviceNetworkId: "ABCD", currentValue: { String n -> attrs[n] }] }
+	long now() { clock }
+	void updateAttr(String n, def v, String unit = null) { attrs[n] = v }
+	void sendEvent(Map e) { attrs[e.name] = e.value; if (e.name == "lastCheckin") checkins++ }
+	void runIn(def secs, String handler) { scheduled << handler }
+	List delayBetween(List cmds, int ms) { cmds }
+	void sendZigbeeCommands(List cmds) { sent += cmds }
+	void recordSuccess() { }
+	String hexToAscii(String hex) { new String(hex.decodeHex() as byte[], "US-ASCII") }
 
 	void logDebug(def msg) { }
 
@@ -204,7 +231,7 @@ float powerF = 12.5f
 int bits = Float.floatToIntBits(powerF)
 String floatHex = String.format("%02X%02X%02X%02X",
 	bits & 0xFF, (bits >> 8) & 0xFF, (bits >> 16) & 0xFF, (bits >> 24) & 0xFF)
-String structHex = "03201C95" + "39" + floatHex
+String structHex = "03201C98" + "39" + floatHex
 Map decoded = c.parseXiaomiStruct(structHex)
 assertEq(28, decoded.deviceTemperature, "xiaomi temp tag")
 assertEq(true, Math.abs((decoded.power as float) - 12.5f) < 0.01f, "xiaomi power float")
@@ -240,6 +267,60 @@ assertEq([:], trunc, "xiaomi truncated uint8")
 // Empty / null safe
 assertEq([:], c.parseXiaomiStruct(null), "null struct")
 assertEq([:], c.parseXiaomiStruct(""), "empty struct")
+
+// Metering, replaying the frame this dimmer sent on 2026-12-28 with the light off
+String liveStruct = "0328170521010009210000" + "0A2100000C200A0D23161100001123010000006420006520FE" +
+	"9539000000009B20019C41080000000000000000"
+run([:]) { cx ->
+	Map live = cx.parseXiaomiStruct(liveStruct)
+	assertEq([23, 0, 254, 0.0f], [live.deviceTemperature, live.onOff, live.brightness, live.energy], "live struct decodes")
+	assertEq(false, live.containsKey("power"), "live struct carries no power")
+	cx.attrs = [switch: "on", level: 40]
+	cx.applyXiaomiStruct(live)
+	assertEq(true, cx.attrs.energy == 0 && !cx.attrs.containsKey("power"), "0x95 lands in energy, not power")
+	assertEq(["on", 40, 73], [cx.attrs.switch, cx.attrs.level, cx.attrs.temperature], "struct cannot turn a lit light off")
+	cx.applyXiaomiStruct([energy: 1.234f, voltage: 12034, current: 150])
+	assertEq([1.234, 120.3, 0.150], [cx.attrs.energy, cx.attrs.voltage, cx.attrs.amperage], "energy kWh, centivolts, mA")
+
+	// Values another WS-K05E reported: activePower 144 with divisor 10, analog input 17.7385
+	cx.parseElectricalMeasurement([attrId: "050B", value: "0090"])
+	assertEq(14.4, cx.attrs.power, "active power is tenths of a watt")
+	String w = Integer.toHexString(Float.floatToIntBits(17.73854637145996f))
+	cx.parseAnalogInput([attrId: "0055", value: w, endpoint: "01"])
+	assertEq(14.4, cx.attrs.power, "analog input on another endpoint ignored")
+	cx.parseAnalogInput([attrId: "0055", value: "7F7FFFFF", endpoint: "15"])
+	cx.parseAnalogInput([attrId: "0055", value: "7FC00000", endpoint: "15"])
+	assertEq([14.4, null], [cx.attrs.power, cx.state.meterEndpointSeen], "implausible power ignored")
+	cx.parseAnalogInput([attrId: "0055", value: w, endpoint: "15"])
+	assertEq(17.7, cx.attrs.power, "analog input float watts")
+	cx.parseElectricalMeasurement([attrId: "050B", value: "0090"])
+	assertEq(17.7, cx.attrs.power, "coarser reading no longer overrides endpoint 21")
+}
+run([:]) { cx ->
+	cx.state.sawZigbeeCluster = true
+	cx.attrs = [switch: "off", power: 0.0, energy: 0.0, diagnostic: "Responding normally"]
+	cx.judgeMetering()
+	assertEq("Responding normally", cx.attrs.diagnostic, "zero power with the light off is normal")
+	cx.parseOnOffCluster([attrId: "0000", value: "01"])
+	assertEq(["readMetering"], cx.scheduled, "switching on schedules a power read")
+	cx.parseOnOffCluster([attrId: "0000", value: "01"])
+	assertEq(1, cx.scheduled.size(), "a repeated report does not")
+	cx.readMetering()
+	assertEq(["he rattr 0xABCD 0x15 0x000C 0x0055 {}", "he rattr 0xABCD 0x01 0x0B04 0x050B {}"], cx.sent, "power reads")
+	cx.judgeMetering()
+	assertEq("no metering", cx.attrs.diagnostic, "zeros with the light on flag the neutral wire")
+	cx.attrs.power = 12.0
+	cx.judgeMetering()
+	assertEq("Responding normally", cx.attrs.diagnostic, "hint clears once power is measured")
+}
+run([:]) { cx ->
+	(1..10).each { cx.markSeen(true); cx.clock += 60000 }
+	assertEq(2, cx.checkins, "ten minutes of traffic gives two lastCheckin events")
+}
+assertEq(false, src.contains("onOffConfig") || src.contains("levelConfig"), "no on/off or level reporting setup")
+assertEq("he cr 0xABCD 0x15 0x000C 0x0055 0x39 10 600 {0000803F} {}", c.meterReportingCmd(dni), "power reporting")
+assertEq(["Aqara", "Aqara", "lumi.switch.agl007"],
+	[c.basicText("Aqara"), c.basicText("4171617261"), c.basicText("lumi.switch.agl007")], "basic text")
 
 // version() matches packageManifest when both are available
 def verMatch = src =~ /(?m)String version\(\)\s*\{\s*return\s+"([^"]+)"/

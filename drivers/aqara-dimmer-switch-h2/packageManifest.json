@@ -1,10 +1,10 @@
 {
   "packageName": "Aqara Dimmer Switch H2 (Zigbee)",
   "author": "solaegis",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "minimumHEVersion": "2.2.4",
-  "dateReleased": "2026-08-29",
-  "releaseNotes": "Initial release. Zigbee driver for the Aqara Dimmer Switch H2 (US WS-K05E / lumi.switch.agl007 primary; EU fingerprints best-effort). On/off and level with transition and defaultLevel, US EP1–3 button events (push/hold/doubleTap/release), Aqara FCC0 prefs with confirmed read-back attributes, CurrentMeter + Electrical Measurement bind/read, invertible 0–100 level codec, diagnostic attribute, probe-then-judge health ladder. Device must be switched from Thread to Zigbee in the Aqara Home app before Hubitat pairing.",
+  "dateReleased": "2026-12-28",
+  "releaseNotes": "1.0.1: Fixes a lit light being shown as off, energy shown as power, and power and voltage reading 10x too high. Reads live power from endpoint 21, reports when metering is dead because no neutral wire is connected, and stops logging lastCheckin every minute. Run Configure after updating.\n\n1.0.0: Initial release. Zigbee driver for the Aqara Dimmer Switch H2 (US WS-K05E / lumi.switch.agl007 primary; EU fingerprints best-effort). On/off and level with transition and defaultLevel, US EP1–3 button events (push/hold/doubleTap/release), Aqara FCC0 prefs with confirmed read-back attributes, CurrentMeter + Electrical Measurement bind/read, invertible 0–100 level codec, diagnostic attribute, probe-then-judge health ladder. Device must be switched from Thread to Zigbee in the Aqara Home app before Hubitat pairing.",
   "apps": [],
   "drivers": [
     {
